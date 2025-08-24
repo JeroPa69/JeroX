@@ -23,4 +23,55 @@ def simulate_px(Px, n_vols, freq, sample_size=100):
     return sim_px, noise
 
 
+import numpy as np
+import pandas as pd
+import warnings
+import nolds
+from joblib import Parallel, delayed
+
+def compute_correlation_dimension(price_df, lookback=100, step_size=5, n_jobs=-1, min_valid_points=50):
+    """
+    Compute rolling correlation dimensions for one or multiple assets.
+    Avoids look-ahead bias by handling NaNs within each window.
+    """
+    # --- Input checks ---
+    if not isinstance(price_df, (pd.DataFrame, pd.Series)):
+        raise TypeError("Input must be a pandas DataFrame or Series.")
+    if lookback < min_valid_points:
+        raise ValueError(f"Lookback ({lookback}) must be >= min_valid_points ({min_valid_points}).")
+
+    # Ensure DataFrame format
+    price_df = price_df.to_frame(name=getattr(price_df, "name", "Asset")) if isinstance(price_df, pd.Series) else price_df
+    if price_df.isna().all().all():
+        raise ValueError("Price DataFrame contains only NaNs.")
+
+    dates, assets = price_df.index, price_df.columns
+    window_idx = range(0, len(dates) - lookback + 1, step_size)
+    window_dates = [dates[i + lookback - 1] for i in window_idx]
+
+    def compute_window(prices, start):
+        window = pd.Series(prices[start:start + lookback]).ffill()
+        if window.isna().any():
+            return np.nan
+        logret = np.log(window / window.shift(1)).dropna()
+        if len(logret) < min_valid_points:
+            return np.nan
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            try:
+                val = nolds.corr_dim(logret, emb_dim=3)
+                return val if np.isfinite(val) else np.nan
+            except Exception:
+                return np.nan
+
+    # Parallel per asset
+    corr_dim_results = {
+        asset: Parallel(n_jobs=n_jobs)(
+            delayed(compute_window)(price_df[asset].values, i) for i in window_idx
+        )
+        for asset in assets
+    }
+
+    return pd.DataFrame(corr_dim_results, index=window_dates)
+
 
